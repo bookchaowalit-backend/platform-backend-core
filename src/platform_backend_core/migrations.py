@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import psycopg
+from psycopg import sql
 
 
 class MigrationDriftError(ValueError):
@@ -39,7 +40,7 @@ class MigrationRunner:
         if len(versions) != len(set(versions)) or versions != sorted(versions):
             raise ValueError('migrations must have unique ordered versions')
         applied = []
-        with psycopg.connect(self.dsn, connect_timeout=5) as conn:
+        with psycopg.connect(self.dsn, connect_timeout=5) as conn, conn.transaction():
             conn.execute('SET LOCAL statement_timeout = 30000')
             conn.execute('SET LOCAL lock_timeout = 10000')
             # All namespaces share this table. Hold initialization authority
@@ -56,7 +57,9 @@ class MigrationRunner:
                     continue
                 if existing and migration.version < max(existing):
                     raise MigrationDriftError('migration history cannot be inserted before existing versions')
-                conn.execute(migration.sql)
+                # Execute via PostgreSQL SPI so the script cannot end the runner's transaction.
+                block = sql.SQL("BEGIN EXECUTE {}; END;").format(sql.Literal(migration.sql)).as_string(conn)
+                conn.execute(sql.SQL("DO LANGUAGE plpgsql {}").format(sql.Literal(block)))
                 conn.execute('INSERT INTO platform_schema_migrations (namespace,version,checksum) VALUES (%s,%s,%s)', (self.namespace,migration.version,migration.checksum))
                 applied.append(migration.version)
         return applied
