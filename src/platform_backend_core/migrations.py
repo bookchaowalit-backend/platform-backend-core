@@ -59,6 +59,7 @@ class MigrationRunner:
                     raise MigrationDriftError('migration history cannot be inserted before existing versions')
                 # Execute via PostgreSQL SPI so the script cannot end the runner's transaction.
                 block = sql.SQL("BEGIN EXECUTE {}; END;").format(sql.Literal(migration.sql)).as_string(conn)
+                # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- executing the service's own checked-in migration script is the runner's purpose; it is quoted with sql.Literal inside a DO block
                 conn.execute(sql.SQL("DO LANGUAGE plpgsql {}").format(sql.Literal(block)))
                 conn.execute('INSERT INTO platform_schema_migrations (namespace,version,checksum) VALUES (%s,%s,%s)', (self.namespace,migration.version,migration.checksum))
                 applied.append(migration.version)
