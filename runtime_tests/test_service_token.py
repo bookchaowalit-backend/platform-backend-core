@@ -268,3 +268,23 @@ def test_a_bad_key_error_hides_the_key_and_its_cause(keys, identity):
         source(keys, identity, [0.0], private_key_pem=broken)
     assert 'c2VjcmV0' not in str(caught.value)
     assert caught.value.__cause__ is None and caught.value.__suppress_context__
+
+
+def test_invalidate_drops_the_token_and_renews_on_the_next_call(keys, identity):
+    now = [1000.0]
+    tokens = source(keys, identity, now)
+    assert tokens.authorization() == 'Bearer token-1'
+    tokens.invalidate()
+    assert tokens.authorization() == 'Bearer token-2'
+    assert len(identity.calls) == 2
+
+
+def test_invalidate_also_ends_the_backoff_after_a_failed_renewal(keys, identity):
+    now = [1000.0]
+    tokens = source(keys, identity, now)
+    identity.status, identity.body = 500, b''
+    with pytest.raises(ServiceTokenError):
+        tokens.authorization()
+    identity.status, identity.body = 200, None
+    tokens.invalidate()
+    assert tokens.authorization() == 'Bearer token-2'

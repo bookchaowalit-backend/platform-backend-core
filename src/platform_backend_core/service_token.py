@@ -93,6 +93,12 @@ class ServiceTokenSource:
     def __repr__(self) -> str:
         return f'ServiceTokenSource(client_id={self._client_id!r}, audience={self._audience!r})'
 
+    def invalidate(self) -> None:
+        """Drop the cached token, e.g. after the service answered 401/403: the next call renews it."""
+        with self._lock:
+            self._token = None
+            self._expires_at = self._renew_at = self._retry_at = 0.0
+
     def authorization(self) -> str:
         with self._lock:
             now = self._clock()
