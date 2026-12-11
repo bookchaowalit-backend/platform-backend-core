@@ -168,10 +168,13 @@ Pass all immutable migrations in lexicographically ordered, unique versions.
 The runner takes the shared history-table advisory lock before the namespace
 advisory lock, in the same order for every runner, and checks SHA-256 history.
 Both locks remain held through commit, so different namespaces also serialize
-while initializing/applying migrations. The runner applies pending SQL plus history atomically in one transaction. Changed,
-missing, reordered or backfilled history fails closed. It uses a separate
-explicit DSN, five-second connection timeout, 30-second statement timeout and
-ten-second lock timeout. Migration SQL is trusted release code and must be
+while initializing and applying migrations. The runner applies pending SQL and history
+in one transaction. It executes each migration through PostgreSQL's procedural SQL
+interface, which rejects commands that try to end the runner's transaction.
+The explicit migration role needs USAGE on `plpgsql`, which PostgreSQL installs by default.
+Changed, missing, reordered or backfilled history fails closed. The runner uses a separate
+explicit DSN, a five-second connection timeout, a 30-second timeout per pending migration file,
+and a ten-second timeout per lock acquisition. Migration SQL is trusted release code and must be
 transactional; concurrent index creation and manual transaction control do not
 belong in these files. Never edit an applied file; add a new version.
 

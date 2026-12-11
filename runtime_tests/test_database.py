@@ -88,6 +88,66 @@ def test_migration_atomicity_drift_and_concurrent_lock(db_env):
         assert conn.execute("SELECT to_regclass('lost')").fetchone() == (None,)
 
 
+@pytest.mark.parametrize(
+    ("boundary", "sqlstate"),
+    [
+        ("COMMIT", "0A000"),
+        ("ROLLBACK", "0A000"),
+        ("END", "0A000"),
+        ("COMMIT AND CHAIN", "0A000"),
+        ("DO $nested$ BEGIN COMMIT; END $nested$", "2D000"),
+    ],
+)
+def test_migration_rejects_internal_transaction_boundaries_without_partial_release(db_env, boundary, sqlstate):
+    dsn = db_env[0]
+    runner = core().MigrationRunner(dsn, namespace="atomic_release")
+    existing = core().Migration("001", "CREATE TABLE previously_applied (id integer)")
+    assert runner.apply([existing]) == ["001"]
+
+    first = core().Migration("002", "CREATE TABLE earlier_in_release (id integer)")
+    invalid = core().Migration(
+        "003", f"CREATE TABLE invalid_release (id integer); {boundary}; SELECT 1/0"
+    )
+    with pytest.raises(psycopg.Error) as rejected:
+        runner.apply([existing, first, invalid])
+
+    with psycopg.connect(dsn) as conn:
+        assert conn.execute(
+            "SELECT to_regclass('previously_applied'), to_regclass('earlier_in_release'), "
+            "to_regclass('invalid_release')"
+        ).fetchone() == ("previously_applied", None, None)
+        assert conn.execute(
+            "SELECT version FROM platform_schema_migrations WHERE namespace='atomic_release'"
+        ).fetchall() == [("001",)]
+    assert rejected.value.sqlstate == sqlstate
+
+
+def test_migration_preserves_quoted_postgresql_procedural_sql_under_ddl_role(db_env):
+    ddl_dsn = db_env[1]
+    script = core().Migration("001", """
+        -- COMMIT and ROLLBACK here are comments.
+        CREATE TABLE migration_text (value text);
+        CREATE FUNCTION migration_fixture(value text) RETURNS text LANGUAGE plpgsql
+        AS $body$
+        BEGIN
+            RETURN value || ' and COMMIT; it''s literal text';
+        END;
+        $body$;
+        DO $data$
+        BEGIN
+            INSERT INTO migration_text VALUES (migration_fixture(E'a\\\\b'));
+        END;
+        $data$;
+    """)
+    runner = core().MigrationRunner(ddl_dsn, namespace="procedural_release")
+    assert runner.apply([script]) == ["001"]
+    assert runner.apply([script]) == []
+    with psycopg.connect(ddl_dsn) as conn:
+        assert conn.execute("SELECT value FROM migration_text").fetchone() == (
+            "a\\b and COMMIT; it's literal text",
+        )
+
+
 def test_pool_bounds_and_workspace_type():
     with pytest.raises(ValueError):
         core().Database('postgresql://unused', max_size=0)
