@@ -15,11 +15,9 @@ from contextlib import contextmanager
 from typing import Any
 
 import jwt
-import psycopg
 import pytest
 from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.testclient import TestClient
-from psycopg import sql
 
 from platform_backend_core.apikit import (
     AdminConfig,
@@ -77,12 +75,13 @@ def _postgres():
         pytest.skip('PLATFORM_TEST_DSN required: PostgreSQL adapter not executed')
     from platform_backend_core.testing import temporary_database
     with temporary_database(admin_dsn, prefix='apikit_') as temporary:
-        grant = sql.SQL('GRANT CREATE ON SCHEMA public TO {}').format(sql.Identifier(temporary.runtime_role))
-        with psycopg.connect(temporary.admin_dsn) as conn:
-            conn.execute(grant)
+        owner = PostgresStore(temporary.admin_dsn)  # migrations run as the owner, as a release step
+        owner.migrate()
+        owner.migrate()  # idempotent
+        owner.close()
+        temporary.grant_schema()  # the runtime role gets DML only (no DDL, no RLS bypass)
         store = PostgresStore(temporary.runtime_dsn)
         try:
-            store.migrate()
             yield store, temporary.runtime_dsn
         finally:
             store.close()
