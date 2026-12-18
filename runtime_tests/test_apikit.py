@@ -77,8 +77,9 @@ def _postgres():
         pytest.skip('PLATFORM_TEST_DSN required: PostgreSQL adapter not executed')
     from platform_backend_core.testing import temporary_database
     with temporary_database(admin_dsn, prefix='apikit_') as temporary:
+        grant = sql.SQL('GRANT CREATE ON SCHEMA public TO {}').format(sql.Identifier(temporary.runtime_role))
         with psycopg.connect(temporary.admin_dsn) as conn:
-            conn.execute(sql.SQL('GRANT CREATE ON SCHEMA public TO {}').format(sql.Identifier(temporary.runtime_role)))
+            conn.execute(grant)
         store = PostgresStore(temporary.runtime_dsn)
         try:
             store.migrate()
@@ -117,7 +118,7 @@ class Clock:
 
 # --- request id -------------------------------------------------------------------------------------------------
 
-def _rid_app():
+def _rid_app(**options):
     app = FastAPI()
 
     @app.get('/x')
@@ -134,7 +135,7 @@ def _rid_app():
         from fastapi.responses import JSONResponse
         return JSONResponse({}, headers={'X-Request-ID': 'app-set'})
 
-    app.add_middleware(RequestIdMiddleware)
+    app.add_middleware(RequestIdMiddleware, **options)
     return app
 
 
@@ -168,11 +169,13 @@ def test_request_id_generated_when_missing_and_overrides_the_app_header():
 
 
 def test_unhandled_errors_keep_the_500_body_and_carry_the_request_id():
-    client = TestClient(_rid_app(), raise_server_exceptions=False)
+    client = TestClient(_rid_app(plain_500=True), raise_server_exceptions=False)
     r = client.get('/boom', headers={'X-Request-ID': 'err-1'})
     assert (r.status_code, r.text, r.headers['X-Request-ID']) == (500, 'Internal Server Error', 'err-1')
     with pytest.raises(RuntimeError):
-        TestClient(_rid_app()).get('/boom')  # still re-raised for the server, logs and Sentry
+        TestClient(_rid_app(plain_500=True)).get('/boom')  # still re-raised for the server, logs and Sentry
+    default = TestClient(_rid_app(), raise_server_exceptions=False).get('/boom')
+    assert default.status_code == 500 and 'X-Request-ID' not in default.headers  # Starlette's own handler answers
 
 
 def test_request_id_reaches_logs_and_sentry(monkeypatch, caplog):

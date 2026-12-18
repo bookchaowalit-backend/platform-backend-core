@@ -59,10 +59,14 @@ class RequestIdMiddleware:
 
     Sets ``scope['state']['request_id']`` (``request.state.request_id`` in Starlette/FastAPI), the context
     variable read by ``current_request_id()`` and the log filter, and the Sentry ``request_id`` tag.
+
+    ``plain_500=True``: on an unhandled error, answer Starlette's own plain ``500 Internal Server Error`` here,
+    with the request id, before re-raising. Use it only when the app has no ``debug=True`` and no 500/Exception
+    handler, because those run outside user middleware and would no longer get to answer.
     """
 
-    def __init__(self, app: Any, *, sentry: bool = True) -> None:
-        self.app, self.sentry = app, sentry
+    def __init__(self, app: Any, *, sentry: bool = True, plain_500: bool = False) -> None:
+        self.app, self.sentry, self.plain_500 = app, sentry, plain_500
 
     async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
         if scope['type'] not in ('http', 'websocket'):
@@ -89,7 +93,7 @@ class RequestIdMiddleware:
         except Exception:
             # An unhandled error: answer the same plain 500 Starlette's ServerErrorMiddleware would, but with the
             # request id, then re-raise so the server error middleware, the logs and Sentry still see the error.
-            if scope['type'] == 'http' and not started:
+            if self.plain_500 and scope['type'] == 'http' and not started:
                 await send_with_id({'type': 'http.response.start', 'status': 500,
                                     'headers': [(b'content-type', b'text/plain; charset=utf-8'),
                                                 (b'content-length', b'21')]})

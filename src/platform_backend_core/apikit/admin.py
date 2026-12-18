@@ -82,8 +82,8 @@ class AdminConfig:
 
 def _host_of(request: Request) -> str:
     host = (request.headers.get('host') or '').strip().lower()
-    if host.startswith('['):  # [::1]:8000
-        return host.split(']', 1)[0] + ']'
+    if host.startswith('[') and ']' in host:  # [::1]:8000
+        return host[:host.index(']') + 1]
     return host.rsplit(':', 1)[0] if host.count(':') == 1 else host
 
 
