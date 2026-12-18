@@ -10,6 +10,11 @@ package: workspace JWT verification, PostgreSQL transaction context, explicit
 migrations, HTTP lifecycle and disposable database test support.
 See [`docs/runtime.md`](docs/runtime.md) for interfaces and installation.
 
+`platform_backend_core.apikit` is the shared standard for public API products: request id, durable
+quota, usage metering, audit log and a separate admin surface, on SQLite or PostgreSQL. See
+[`docs/api-product-standard.md`](docs/api-product-standard.md) and the one-page
+[adoption guide](docs/api-product-adoption.md).
+
 ## Repository boundary
 
 - **Owner:** `bookchaowalit-backend`
