@@ -35,7 +35,9 @@ from .store import CursorStore
 _LOG = logging.getLogger('platform_backend_core.apikit.forward')
 USAGE, AUDIT = 'usage', 'audit'
 USAGE_SCOPE, AUDIT_SCOPE = 'credits:usage-write', 'audit:write'
-USAGE_BATCH, AUDIT_BATCH = 500, 40  # receivers' limits: credits 500 per batch, security 40 (8 KiB body)
+# Receivers' limits: credits takes 500 events per batch; security 40 and 8 KiB per body, so 30 maximum-size
+# audit events (about 6.2 KiB) always fit.
+USAGE_BATCH, AUDIT_BATCH = 500, 30
 MAX_RESPONSE_BYTES = 256 * 1024
 Post = Callable[[str, bytes, Mapping[str, str], float], tuple[int, bytes]]
 _ON = frozenset({'1', 'on', 'true', 'yes'})
