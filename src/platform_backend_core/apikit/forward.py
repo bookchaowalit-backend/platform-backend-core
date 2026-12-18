@@ -95,18 +95,26 @@ class HttpBatchSender:
             self.tokens.invalidate()  # a revoked or re-scoped client: fetch a fresh token next time
         if not 200 <= status < 300:
             raise ForwardError(f'{self.name}: downstream answered HTTP {status}')
-        self._log_refusals(raw)
+        self._acknowledged(raw, len(events))
 
-    def _log_refusals(self, raw: bytes) -> None:
+    def _acknowledged(self, raw: bytes, sent: int) -> None:
+        """A 2xx counts only with the receivers' acknowledgement: ``counts`` that add up to the events sent.
+
+        Anything else (an HTML page from a wrong URL, a proxy's empty 200, a truncated body) is a failure, so the
+        cursor stays and the batch is sent again once the URL is right.
+        """
         try:
-            data = json.loads(raw) if raw and len(raw) <= MAX_RESPONSE_BYTES else {}
+            data = json.loads(raw) if raw and len(raw) <= MAX_RESPONSE_BYTES else None
         except ValueError:
-            return
-        counts = data.get('counts') if isinstance(data, dict) else None
-        if not isinstance(counts, dict):
-            return
-        refused = {k: v for k, v in counts.items()
-                   if k in ('rejected', 'conflict') and isinstance(v, int) and not isinstance(v, bool) and v > 0}
+            data = None
+        raw_counts = data.get('counts') if isinstance(data, dict) else None
+        counts: dict[str, int] = {}
+        if isinstance(raw_counts, dict):
+            counts = {str(k): v for k, v in raw_counts.items() if isinstance(v, int) and not isinstance(v, bool)}
+        if (not isinstance(raw_counts, dict) or len(counts) != len(raw_counts) or any(v < 0 for v in counts.values())
+                or sum(counts.values()) != sent):
+            raise ForwardError(f'{self.name}: downstream answered 2xx without acknowledging the batch')
+        refused = {k: v for k, v in counts.items() if k in ('rejected', 'conflict') and v > 0}
         if refused:
             _LOG.warning('%s: downstream refused events for good %s (not resent)', self.name, refused)
 
@@ -142,8 +150,17 @@ class Forwarder:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
+    def _same_product(self, product: str) -> None:
+        # The cursor is kept per Forwarder product; a meter or log of another product would move the wrong cursor.
+        if product != self.product:
+            raise ValueError('the meter or audit log belongs to another product')
+
     def add_usage(self, meter: Meter, sender: Any, *, limit: int = USAGE_BATCH, settle_seconds: float = 60,
                   workspace_of: Callable[[str], str | None] | None = None) -> 'Forwarder':
+        """``settle_seconds`` must exceed the longest write transaction on the store (PostgreSQL: a lower ``seq``
+        can commit after a higher one); SQLite writes are serialised, so any value is safe there."""
+        self._same_product(meter.product)
+
         def batch(after: int) -> tuple[list[dict[str, Any]], int]:
             events, cursor = meter.export(after, limit, settle_seconds=settle_seconds)
             return [to_credits_usage(e, workspace_of(e.key_id) if workspace_of else None) for e in events], cursor
@@ -152,6 +169,9 @@ class Forwarder:
         return self
 
     def add_audit(self, audit: AuditLog, sender: Any, *, limit: int = AUDIT_BATCH) -> 'Forwarder':
+        """Audit appends are serialised per product (lock), so ``seq`` order is commit order: no settle window."""
+        self._same_product(audit.product)
+
         def batch(after: int) -> tuple[list[dict[str, Any]], int]:
             events = audit.list(after, limit)
             return [to_platform_security(e) for e in events], (events[-1].seq if events else after)
@@ -187,10 +207,12 @@ class Forwarder:
         return status
 
     def start(self) -> None:
-        if self._thread is not None or not self.streams:
+        """Start the daemon thread. A previous thread still finishing a request is never joined by a second one."""
+        if not self.streams or (self._thread is not None and self._thread.is_alive()):
             return
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._loop, name=f'apikit-forward-{self.product}', daemon=True)
+        stop = self._stop = threading.Event()  # a fresh event per thread: an old thread keeps seeing its own stop
+        self._thread = threading.Thread(target=self._loop, args=(stop,), name=f'apikit-forward-{self.product}',
+                                        daemon=True)
         self._thread.start()
         _LOG.info('forwarding on for %s: %s', self.product, ', '.join(sorted(self.streams)))
 
@@ -198,13 +220,14 @@ class Forwarder:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout)
-            self._thread = None
+            if not self._thread.is_alive():
+                self._thread = None
 
-    def _loop(self) -> None:
-        while not self._stop.is_set():
+    def _loop(self, stop: threading.Event) -> None:
+        while not stop.is_set():
             self.run_once()
             due = min(s.next_at for s in self.streams.values())
-            self._stop.wait(max(1.0, min(self.interval, due - self.clock())))
+            stop.wait(max(1.0, min(self.interval, due - self.clock())))
 
 
 @dataclass(frozen=True)

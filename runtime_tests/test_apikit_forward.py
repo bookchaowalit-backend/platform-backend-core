@@ -121,6 +121,9 @@ def test_audit_mapping_names_product_and_non_success_outcome(tmp_path):
     assert to_platform_security(denied) == {'idempotency_key': denied.event_id,
                                             'action': 'demo-api.admin.auth.denied', 'target': 'internal_admin_keys'}
     assert to_platform_security(failed)['action'] == 'demo-api.admin.key.create.failure'
+    for leaked in ('owner@example.com', 'tba_' + 'a' * 20, 'Bearer abc', 'eyJhbGciOiJSUzI1NiJ9'):
+        event = log.record(actor='o', action='admin.key.note', target=leaked, strict=True)
+        assert event is not None and to_platform_security(event)['target'] == 'redacted'
 
 
 # --- forwarder ---------------------------------------------------------------------------------------------------
@@ -145,6 +148,63 @@ def test_at_least_once_cursor_moves_only_after_acceptance(store_env):  # noqa: F
     assert again.run_once().sent == {'usage': 3}
     assert [e['request_id'] for b in sender.batches for e in b] == ['r0', 'r1', 'r2', 'r3', 'r4']
     assert again.run_once(force=True).sent == {'usage': 0}
+
+
+def test_a_lost_cursor_write_resends_the_same_batch(tmp_path):
+    """Accepted downstream, then the cursor write failed (crash, disk): the next pass resends the same events."""
+    store = SQLiteStore(str(tmp_path / 'r.db'))
+    log = AuditLog(store, PRODUCT)
+    for i in range(2):
+        log.record(actor='o', action='admin.key.create', target=f'k{i}', strict=True)
+    sender = ListSender()
+    real_set, calls = store.cursor_set, []
+
+    def flaky_set(product, stream, seq):
+        calls.append(seq)
+        if len(calls) == 1:
+            raise OSError('disk full')
+        return real_set(product, stream, seq)
+
+    store.cursor_set = flaky_set  # type: ignore[method-assign]
+    fwd = Forwarder(store, PRODUCT, interval=5).add_audit(log, sender)
+    assert fwd.run_once().failed == {'audit': 'OSError'} and store.cursor_get(PRODUCT, 'audit') == 0
+    assert fwd.run_once(force=True).sent == {'audit': 2} and store.cursor_get(PRODUCT, 'audit') == 2
+    first, second = ([e['idempotency_key'] for e in batch] for batch in sender.batches)
+    assert first == second  # same idempotency keys: the receiver dedupes the resend
+
+
+def test_streams_must_belong_to_the_forwarder_product(tmp_path):
+    store = SQLiteStore(str(tmp_path / 'p.db'))
+    fwd = Forwarder(store, PRODUCT)
+    with pytest.raises(ValueError):
+        fwd.add_usage(Meter(store, 'other-api'), ListSender())
+    with pytest.raises(ValueError):
+        fwd.add_audit(AuditLog(store, 'other-api'), ListSender())
+
+
+def test_a_slow_stop_never_leaves_two_workers(tmp_path):
+    import threading
+    store = SQLiteStore(str(tmp_path / 's.db'))
+    log = AuditLog(store, PRODUCT)
+    log.record(actor='o', action='admin.key.create', target='k1', strict=True)
+    entered, release = threading.Event(), threading.Event()
+
+    class Blocking:
+        def send(self, events):
+            entered.set()
+            release.wait(5)
+
+    fwd = Forwarder(store, PRODUCT, interval=1).add_audit(log, Blocking())
+    fwd.start()
+    assert entered.wait(5)
+    first = fwd._thread
+    fwd.stop(timeout=0.05)  # still inside send()
+    assert fwd._thread is first and first is not None and first.is_alive()
+    fwd.start()  # refused: the old worker is still running
+    assert fwd._thread is first
+    release.set()
+    fwd.stop()
+    assert fwd._thread is None and not first.is_alive()
 
 
 def test_streams_back_off_independently_and_never_raise(tmp_path, caplog):
@@ -232,8 +292,22 @@ def test_sender_refusals_raise_without_leaking(pem, caplog):
                         post=Downstream()).send([{}])
     with caplog.at_level(logging.WARNING):
         HttpBatchSender('https://x.example/v1/usage', _tokens(pem, server),
-                        post=Downstream(counts={'created': 1, 'conflict': 2, 'rejected': 0})).send([{}])
+                        post=Downstream(counts={'created': 1, 'conflict': 2, 'rejected': 0})).send([{}, {}, {}])
     assert "{'conflict': 2}" in caplog.text and SECRET_MARK not in caplog.text
+
+
+@pytest.mark.parametrize('reply', [b'<html>ok</html>', b'', b'{}', b'{"counts": {"created": 2}}',
+                                   b'{"counts": {"created": "1"}}', b'{"counts": {"created": -1, "x": 2}}',
+                                   b'{"counts": [1]}', b'x' * (300 * 1024)])
+def test_a_2xx_without_acknowledgement_keeps_the_cursor(pem, tmp_path, reply):
+    """A wrong URL that answers 200 (a web page, a proxy) must not swallow the batch."""
+    store = SQLiteStore(str(tmp_path / 'ack.db'))
+    log = AuditLog(store, PRODUCT)
+    log.record(actor='o', action='admin.key.create', target='k1', strict=True)
+    sender = HttpBatchSender('https://x.example/v1/audit/events', _tokens(pem, TokenServer()),
+                             post=lambda url, body, headers, timeout: (200, reply))
+    status = Forwarder(store, PRODUCT, interval=5).add_audit(log, sender).run_once()
+    assert 'without acknowledging' in status.failed['audit'] and store.cursor_get(PRODUCT, 'audit') == 0
 
 
 @pytest.mark.parametrize('url,ok', [

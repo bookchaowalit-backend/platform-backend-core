@@ -184,5 +184,7 @@ def to_platform_security(event: AuditEvent) -> dict[str, Any]:
     action = f'{event.product}.{event.action}'
     if event.outcome != 'success' and not action.endswith('.' + event.outcome):
         action = f'{action}.{event.outcome}'
-    return {'idempotency_key': event.event_id, 'action': security_label(action),
-            'target': security_label(event.target)}
+    target = event.target
+    if target is not None and _SECRET_VALUE.search(target):
+        target = 'redacted'  # an e-mail address, a token or a provider key never leaves the product
+    return {'idempotency_key': event.event_id, 'action': security_label(action), 'target': security_label(target)}
