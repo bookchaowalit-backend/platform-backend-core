@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.error import HTTPError
 from urllib.parse import urlparse
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from ..service_token import ServiceTokenError, ServiceTokenSource
 from .audit import AuditLog, to_platform_security
@@ -35,9 +35,11 @@ from .store import CursorStore
 _LOG = logging.getLogger('platform_backend_core.apikit.forward')
 USAGE, AUDIT = 'usage', 'audit'
 USAGE_SCOPE, AUDIT_SCOPE = 'credits:usage-write', 'audit:write'
-# Receivers' limits: credits takes 500 events per batch; security 40 and 8 KiB per body, so 30 maximum-size
+# Receivers' limits: credits takes up to 500 events per batch (one transaction, a few round trips each), so 200
+# keeps a batch well inside its 30 s request budget; security takes 40 and 8 KiB per body, so 30 maximum-size
 # audit events (about 6.2 KiB) always fit.
-USAGE_BATCH, AUDIT_BATCH = 500, 30
+USAGE_BATCH, AUDIT_BATCH = 200, 30
+ACK_STATUSES = frozenset({'created', 'duplicate', 'conflict', 'rejected'})
 MAX_RESPONSE_BYTES = 256 * 1024
 Post = Callable[[str, bytes, Mapping[str, str], float], tuple[int, bytes]]
 _ON = frozenset({'1', 'on', 'true', 'yes'})
@@ -55,7 +57,8 @@ class _NoRedirect(HTTPRedirectHandler):
 def _post(url: str, body: bytes, headers: Mapping[str, str], timeout: float) -> tuple[int, bytes]:
     request = Request(url, data=body, method='POST', headers=dict(headers))
     try:
-        with build_opener(_NoRedirect).open(request, timeout=timeout) as response:
+        # No proxies: an HTTP(S)_PROXY variable must never receive the bearer token or the events.
+        with build_opener(ProxyHandler({}), _NoRedirect).open(request, timeout=timeout) as response:
             return response.status, response.read(MAX_RESPONSE_BYTES + 1)
     except HTTPError as error:
         error.close()
@@ -111,7 +114,8 @@ class HttpBatchSender:
         counts: dict[str, int] = {}
         if isinstance(raw_counts, dict):
             counts = {str(k): v for k, v in raw_counts.items() if isinstance(v, int) and not isinstance(v, bool)}
-        if (not isinstance(raw_counts, dict) or len(counts) != len(raw_counts) or any(v < 0 for v in counts.values())
+        if (not isinstance(raw_counts, dict) or len(counts) != len(raw_counts) or not counts.keys() <= ACK_STATUSES
+                or any(v < 0 for v in counts.values())
                 or sum(counts.values()) != sent):
             raise ForwardError(f'{self.name}: downstream answered 2xx without acknowledging the batch')
         refused = {k: v for k, v in counts.items() if k in ('rejected', 'conflict') and v > 0}

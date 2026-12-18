@@ -77,7 +77,7 @@ FORWARDER = build_forwarder('MYAPI_', cursors=store, product=PRODUCT, meter=mete
 # in the app lifespan: if FORWARDER: FORWARDER.start() ... FORWARDER.stop()
 ```
 
-Variables: `MYAPI_USAGE_FORWARD=on` + `MYAPI_USAGE_FORWARD_URL` (credits `https://.../v1/usage`),
+Variables (the receiver must list this client: credits `CREDITS_USAGE_PRODUCTS_JSON` binds its subject to the product): `MYAPI_USAGE_FORWARD=on` + `MYAPI_USAGE_FORWARD_URL` (credits `https://.../v1/usage`),
 `MYAPI_AUDIT_FORWARD=on` + `MYAPI_AUDIT_FORWARD_URL` (security `https://.../v1/audit/events`), and the service
 identity `MYAPI_FORWARD_TOKEN_URL`, `MYAPI_FORWARD_CLIENT_ID`, `MYAPI_FORWARD_PRIVATE_KEY_PEM` (secret store
 only). Register the client in platform-identity first (scopes `credits:usage-write`, `audit:write`; audiences

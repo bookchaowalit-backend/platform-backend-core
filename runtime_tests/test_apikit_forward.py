@@ -121,6 +121,10 @@ def test_audit_mapping_names_product_and_non_success_outcome(tmp_path):
     assert to_platform_security(denied) == {'idempotency_key': denied.event_id,
                                             'action': 'demo-api.admin.auth.denied', 'target': 'internal_admin_keys'}
     assert to_platform_security(failed)['action'] == 'demo-api.admin.key.create.failure'
+    long_denied = log.record(actor='o', action='admin.' + 'x' * 55, target='k', outcome='denied', strict=True)
+    assert long_denied is not None
+    label = to_platform_security(long_denied)['action']
+    assert len(label) == 64 and label.endswith('.denied')
     for leaked in ('owner@example.com', 'tba_' + 'a' * 20, 'Bearer abc', 'eyJhbGciOiJSUzI1NiJ9'):
         event = log.record(actor='o', action='admin.key.note', target=leaked, strict=True)
         assert event is not None and to_platform_security(event)['target'] == 'redacted'
@@ -298,7 +302,7 @@ def test_sender_refusals_raise_without_leaking(pem, caplog):
 
 @pytest.mark.parametrize('reply', [b'<html>ok</html>', b'', b'{}', b'{"counts": {"created": 2}}',
                                    b'{"counts": {"created": "1"}}', b'{"counts": {"created": -1, "x": 2}}',
-                                   b'{"counts": [1]}', b'x' * (300 * 1024)])
+                                   b'{"counts": [1]}', b'x' * (300 * 1024), b'{"counts": {"ok": 1}}'])
 def test_a_2xx_without_acknowledgement_keeps_the_cursor(pem, tmp_path, reply):
     """A wrong URL that answers 200 (a web page, a proxy) must not swallow the batch."""
     store = SQLiteStore(str(tmp_path / 'ack.db'))
