@@ -35,6 +35,7 @@ quota, meter = Quota(store, 'my-api'), Meter(store, 'my-api', forbidden_key_pref
 
 def require_key(request: Request, x_api_key: str | None = Header(default=None)):
     key = find_key(x_api_key)                      # your key lookup (store only a hash of the key)
+    # key.id: stable and unique (derived from the key hash), never a display name
     decision = quota.hit(key.id, {'minute': plan.per_minute, 'day': plan.per_day})
     if not decision.allowed:
         raise HTTPException(429, ..., headers={'Retry-After': str(decision.retry_after)})
@@ -44,7 +45,8 @@ def require_key(request: Request, x_api_key: str | None = Header(default=None)):
 
 After the response (an `http` middleware): when `request.state.api_key` is set, call
 `meter.record(key_id=key.id, operation=<route template>, status=<status>, units=request.state.units)`.
-It never raises. Use the route template, never the raw path.
+It never raises and records only 2xx outcomes. Use the route template, never the raw path. A product that
+already promises a rolling 60-second limit keeps that limiter and charges only `{'day': ...}` here.
 
 ## 5. Audit
 

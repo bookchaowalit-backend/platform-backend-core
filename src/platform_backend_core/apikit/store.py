@@ -2,7 +2,8 @@
 
 Tables (all prefixed ``apikit_``, additive only; schema version in ``apikit_schema``):
 - ``apikit_quota``: one counter per product, key id, period ('minute'/'day') and bucket;
-- ``apikit_usage_events``: append-only, one row per key per billable call, unique (product, key_id, request_id);
+- ``apikit_usage_events``: append-only, one row per key per billable call, unique (product, key_id, operation,
+  request_id);
 - ``apikit_usage_daily``: daily rollup, rebuilt from the events (derived, safe to rebuild);
 - ``apikit_audit``: append-only admin/security events, hash-chained per product.
 Append-only is enforced by triggers in both dialects (usage rows may only increase ``duplicates``).
@@ -29,7 +30,7 @@ SQLITE_STATEMENTS: tuple[str, ...] = (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE,
     product TEXT NOT NULL, key_id TEXT NOT NULL, operation TEXT NOT NULL, units INTEGER NOT NULL,
     status INTEGER NOT NULL, request_id TEXT NOT NULL, occurred_at TEXT NOT NULL, day TEXT NOT NULL,
-    duplicates INTEGER NOT NULL DEFAULT 0, UNIQUE (product, key_id, request_id))""",
+    duplicates INTEGER NOT NULL DEFAULT 0, UNIQUE (product, key_id, operation, request_id))""",
     'CREATE INDEX IF NOT EXISTS apikit_usage_events_day ON apikit_usage_events (product, day)',
     """CREATE TABLE IF NOT EXISTS apikit_usage_daily (
     product TEXT NOT NULL, day TEXT NOT NULL, key_id TEXT NOT NULL, operation TEXT NOT NULL,
@@ -64,7 +65,7 @@ CREATE TABLE IF NOT EXISTS apikit_usage_events (
     seq BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, event_id TEXT NOT NULL UNIQUE,
     product TEXT NOT NULL, key_id TEXT NOT NULL, operation TEXT NOT NULL, units BIGINT NOT NULL,
     status INTEGER NOT NULL, request_id TEXT NOT NULL, occurred_at TEXT NOT NULL, day TEXT NOT NULL,
-    duplicates BIGINT NOT NULL DEFAULT 0, UNIQUE (product, key_id, request_id));
+    duplicates BIGINT NOT NULL DEFAULT 0, UNIQUE (product, key_id, operation, request_id));
 CREATE INDEX IF NOT EXISTS apikit_usage_events_day ON apikit_usage_events (product, day);
 CREATE TABLE IF NOT EXISTS apikit_usage_daily (
     product TEXT NOT NULL, day TEXT NOT NULL, key_id TEXT NOT NULL, operation TEXT NOT NULL,
@@ -197,17 +198,18 @@ class _SQLStore:
     # --- usage -------------------------------------------------------------------------------------------
 
     def usage_insert(self, event: dict[str, Any]) -> bool:
-        """True for a new event; False when (product, key_id, request_id) exists (its duplicates goes up)."""
+        """True for a new event; False when (product, key_id, operation, request_id) exists (duplicates goes up)."""
         with self._tx() as c:
             row = self._x(c, 'INSERT INTO apikit_usage_events (event_id, product, key_id, operation, units, status, '
                              'request_id, occurred_at, day) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) '
-                             'ON CONFLICT (product, key_id, request_id) DO NOTHING RETURNING seq',
+                             'ON CONFLICT (product, key_id, operation, request_id) DO NOTHING RETURNING seq',
                           tuple(event[k] for k in ('event_id', 'product', 'key_id', 'operation', 'units', 'status',
                                                    'request_id', 'occurred_at', 'day'))).fetchone()
             if row is not None:
                 return True
             self._x(c, 'UPDATE apikit_usage_events SET duplicates = duplicates + 1 WHERE product = ? AND key_id = ? '
-                       'AND request_id = ?', (event['product'], event['key_id'], event['request_id']))
+                       'AND operation = ? AND request_id = ?',
+                    (event['product'], event['key_id'], event['operation'], event['request_id']))
             return False
 
     def usage_rollup(self, product: str, day: str) -> list[tuple]:

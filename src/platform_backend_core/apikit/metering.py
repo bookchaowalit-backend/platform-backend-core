@@ -1,10 +1,14 @@
 """Usage metering: one append-only event per key per billable call, a daily rollup and an export cursor.
 
-Idempotency: an event is unique by (product, key_id, request_id). Recording the same request twice (a retried
-write, a middleware that runs twice, a forwarder replay) keeps one event and counts the repeat in ``duplicates``,
-so duplicate processing is visible instead of silently billed twice. Every event also gets a server-generated
-``event_id``; forwarders use that as the idempotency key downstream. A caller that reuses one ``X-Request-ID`` for
-different calls is metered once per id, and the reuse shows in ``duplicates``. Quota counts every call anyway.
+Billable outcome: only successful calls (2xx) are recorded; a failed attempt is never billed and never masks a
+later successful retry. Quota still counts every accepted call, as before.
+
+Idempotency: an event is unique by (product, key_id, operation, request_id). A successful call recorded twice for
+the same operation and request id (a client retry that reuses its ``X-Request-ID``, a middleware that runs twice,
+a forwarder replay) keeps one event and counts the repeat in ``duplicates``, so duplicate processing is visible
+instead of silently billed twice. The same id on a different operation is a separate event. A retry that sends no
+``X-Request-ID`` gets a new generated id, so it is two events, as two calls always were. Every event also gets a
+server-generated ``event_id``; forwarders use that as the idempotency key downstream.
 
 Never stored: the raw API key, request or response bodies, query strings or personal data. ``operation`` is
 the route template (``/v1/items/{id}``), not the raw path.
@@ -17,7 +21,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import asdict, dataclass
 from typing import Any, Protocol
 
-from .request_id import REQUEST_ID_RE, current_request_id, new_request_id
+from .request_id import current_request_id, is_acceptable, new_request_id
 from .store import USAGE_COLUMNS, UsageStore, utc_stamp
 
 _LOG = logging.getLogger('platform_backend_core.apikit.metering')
@@ -47,25 +51,31 @@ class UsageForwarder(Protocol):
 
 class Meter:
     def __init__(self, store: UsageStore, product: str, *, clock: Callable[[], float] = time.time,
-                 forbidden_key_prefixes: Iterable[str] = ()) -> None:
+                 forbidden_key_prefixes: Iterable[str] = (),
+                 billable: Callable[[int], bool] = lambda status: 200 <= status < 300) -> None:
         if not product:
             raise ValueError('product required')
         self.store, self.product, self.clock = store, product, clock
         self.forbidden = tuple(forbidden_key_prefixes)
+        self.billable = billable
 
     def record(self, *, key_id: str, operation: str, status: int, units: int = 1,
                request_id: str | None = None, strict: bool = False) -> bool | None:
-        """Store one usage event. True = new, False = duplicate of this request, None = not stored (logged).
+        """Store one usage event. True = new, False = duplicate of this request, None = not stored.
+
+        Not billable outcomes (by default anything but 2xx) are skipped silently; invalid input is logged.
 
         ``strict=False`` (default) never raises: metering must not break a customer call.
         """
+        if not self.billable(int(status)):
+            return None
         try:
             if not KEY_ID_RE.fullmatch(key_id or '') or key_id.startswith(self.forbidden):
                 raise ValueError('key_id must be a key identifier, never the key itself')
             if not isinstance(units, int) or isinstance(units, bool) or units < 0:
                 raise ValueError('units must be a non-negative integer')
             rid = request_id or current_request_id() or new_request_id()
-            if not REQUEST_ID_RE.fullmatch(rid):
+            if not is_acceptable(rid):
                 raise ValueError('invalid request id')
             now = self.clock()
             event = {'event_id': uuid.uuid4().hex, 'product': self.product, 'key_id': key_id,

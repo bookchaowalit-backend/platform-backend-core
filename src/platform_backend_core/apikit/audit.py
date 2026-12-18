@@ -16,7 +16,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from .request_id import REQUEST_ID_RE, current_request_id
+from .request_id import current_request_id, is_acceptable
 from .store import AUDIT_COLUMNS, GENESIS, AuditStore, utc_stamp
 
 _LOG = logging.getLogger('platform_backend_core.apikit.audit')
@@ -100,7 +100,7 @@ class AuditLog:
             if target is not None and len(target) > 500:
                 raise ValueError('target too long')
             rid = request_id or current_request_id()
-            if rid is not None and not REQUEST_ID_RE.fullmatch(rid):
+            if rid is not None and not is_acceptable(rid):
                 rid = None
             detail_json = _clean_detail(detail)
             now = self.clock()

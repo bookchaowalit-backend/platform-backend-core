@@ -150,6 +150,29 @@ def test_request_id_accepts_gateway_rule_and_alias(headers, kept):
     assert r.json() == {'state': kept, 'ctx': kept}
 
 
+CREDENTIAL_LIKE = ['tba_' + 'a' * 20, 'TBA_abc', 'sk_live_' + 'x' * 10, 'rk_test_1', 'pk_1', 'whsec_abc',
+                   'eyJhbGciOiJSUzI1NiJ9', 'aaaa.bbbb.cccc', 'hdr1.payload2.sig3-_',
+                   'Zq3Kx9Lm2Pw8Rt5Yv1Bn6Cd4Fg7Hj0Ks3Lq9Wz2Xe5Rc8Vt1By4Nu7Mi0Ok3Pl6Qa9Sd2Fh5Gj8Kl1Zx4Cv7'[:90]]
+
+
+@pytest.mark.parametrize('value', CREDENTIAL_LIKE)
+def test_credential_like_request_ids_are_replaced(value):
+    from platform_backend_core.apikit.request_id import is_acceptable
+    rid, generated = resolve_request_id([(b'x-request-id', value.encode())])
+    assert generated and rid != value
+    r = TestClient(_rid_app()).get('/x', headers={'X-Request-ID': value})
+    assert r.headers['X-Request-ID'] != value and value not in r.text
+    assert not is_acceptable(value)
+    assert Meter(MemoryEvents(), PRODUCT).record(  # type: ignore[arg-type]
+        key_id='k', operation='/v1/x', status=200, request_id=value) is None
+
+
+@pytest.mark.parametrize('value', ['abc-123', 'corr.1:2', uuid.uuid4().hex, str(uuid.uuid4()),
+                                   'order-2026-12-18.retry:2', 'a' * 128, 'x.y.z'])
+def test_ordinary_request_ids_are_kept(value):
+    assert resolve_request_id([(b'x-request-id', value.encode())]) == (value, False)
+
+
 @pytest.mark.parametrize('bad', ['', ' ', 'x' * 129, '-leading', 'a/b', 'ü'])
 def test_request_id_invalid_is_replaced_not_echoed(bad):
     rid, generated = resolve_request_id([(b'x-request-id', bad.encode())])
@@ -321,7 +344,7 @@ def test_metering_is_idempotent_by_request_id(store_env):
     m = Meter(store, PRODUCT, clock=clock, forbidden_key_prefixes=('tba_',))
     assert m.record(key_id='k_1', operation='/v1/tax/vat', status=200, request_id='r1') is True
     assert m.record(key_id='k_1', operation='/v1/tax/vat', status=200, request_id='r1') is False  # retry
-    assert m.record(key_id='k_1', operation='/v1/tax/vat', status=422, request_id='r2') is True
+    assert m.record(key_id='k_1', operation='/v1/tax/vat', status=201, request_id='r2') is True
     assert m.record(key_id='k_2', operation='/v1/tax/vat', status=200, request_id='r1') is True  # other key
     assert m.record(key_id='k_1', operation='/v1/ai/x', status=200, units=5, request_id='r3') is True
     events, cursor = m.export()
@@ -331,10 +354,32 @@ def test_metering_is_idempotent_by_request_id(store_env):
     day = time.strftime('%Y-%m-%d', time.gmtime(clock.now))
     assert m.rollup(day) == [
         {'key_id': 'k_1', 'operation': '/v1/ai/x', 'status_class': 200, 'calls': 1, 'units': 5, 'duplicates': 0},
-        {'key_id': 'k_1', 'operation': '/v1/tax/vat', 'status_class': 200, 'calls': 1, 'units': 1, 'duplicates': 1},
-        {'key_id': 'k_1', 'operation': '/v1/tax/vat', 'status_class': 400, 'calls': 1, 'units': 1, 'duplicates': 0},
+        {'key_id': 'k_1', 'operation': '/v1/tax/vat', 'status_class': 200, 'calls': 2, 'units': 2, 'duplicates': 1},
         {'key_id': 'k_2', 'operation': '/v1/tax/vat', 'status_class': 200, 'calls': 1, 'units': 1, 'duplicates': 0}]
     assert m.rollup(day) == m.rollup(day)  # rebuilding is idempotent
+
+
+def test_metering_identity_includes_the_operation(store_env):
+    """One correlation id reused on two operations is two usage events, not one."""
+    store, _ = store_env
+    m = Meter(store, PRODUCT)
+    assert m.record(key_id='k', operation='/v1/tax/vat', status=200, request_id='same') is True
+    assert m.record(key_id='k', operation='/v1/baht-text', status=200, request_id='same') is True
+    assert m.record(key_id='k', operation='/v1/baht-text', status=200, request_id='same') is False
+    assert [(e.operation, e.duplicates) for e in m.export()[0]] == [('/v1/tax/vat', 0), ('/v1/baht-text', 1)]
+
+
+def test_only_successful_outcomes_are_billed_and_failures_never_mask_a_retry(store_env):
+    store, _ = store_env
+    m = Meter(store, PRODUCT)
+    for status in (400, 401, 422, 429, 500, 502):
+        assert m.record(key_id='k', operation='/v1/x', status=status, request_id='retry-1') is None
+    assert m.export() == ([], 0)
+    assert m.record(key_id='k', operation='/v1/x', status=200, request_id='retry-1') is True  # the retry succeeded
+    [event] = m.export()[0]
+    assert (event.status, event.duplicates) == (200, 0)
+    custom = Meter(store, 'other', billable=lambda status: status < 500)
+    assert custom.record(key_id='k', operation='/v1/x', status=422, request_id='r') is True
 
 
 def test_metering_never_stores_a_raw_key_and_never_raises(store_env):
@@ -535,6 +580,7 @@ def test_legacy_mode_keeps_todays_behaviour(admin_env):
     assert [(e.action, e.outcome) for e in events] == [('admin.auth.denied', 'denied'), ('admin.auth.denied', 'denied'),
                                                        ('admin.key.create', 'success')]
     assert events[2].request_id == 'op-1' and events[0].detail['reason'] == 'static-token'
+    assert {e.target for e in events[:2]} == {'/v1/admin/keys'}  # the route template
 
 
 def test_internal_mode_closes_the_public_surface(admin_env):
@@ -557,6 +603,19 @@ def test_internal_mode_closes_the_public_surface(admin_env):
     assert reasons == ['host', 'token', 'token', 'token', 'token', 'actor', 'scope']
     created = [e for e in admin_env.log.list() if e.action == 'admin.key.create']
     assert [e.actor for e in created] == [OWNER, OWNER]
+
+
+def test_denied_audit_stores_the_route_template_not_the_raw_path(admin_env):
+    secretish = 'tba_' + 'k' * 30
+    route = APIRouter(dependencies=[Depends(AdminGuard(lambda: AdminConfig.from_env('TBA_', admin_env.settings),
+                                                       audit=admin_env.log).legacy())])
+    route.add_api_route('/v1/admin/keys/{name}', lambda name: {}, methods=['PATCH'])
+    admin_env.app.include_router(route)
+    r = admin_env.client.patch(f'/v1/admin/keys/{secretish}', headers={'X-Admin-Token': 'wrong'})
+    assert r.status_code == 401
+    [event] = [e for e in admin_env.log.list() if e.action == 'admin.auth.denied']
+    assert event.target == '/v1/admin/keys/{name}'
+    assert secretish not in repr(admin_env.log.list())
 
 
 def test_both_mode_serves_both_surfaces_during_migration(admin_env):

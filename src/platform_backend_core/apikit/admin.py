@@ -111,7 +111,9 @@ class AdminGuard:
 
     def _deny(self, request: Request, surface: str, reason: str, actor: str = 'anonymous') -> None:
         if self.audit is not None:
-            self.audit.record(actor=actor, action='admin.auth.denied', target=request.url.path[:500],
+            # The route template (/v1/admin/keys/{name}), never the raw path: path segments are caller input.
+            template = getattr(request.scope.get('route'), 'path', None) or '(unmatched)'
+            self.audit.record(actor=actor, action='admin.auth.denied', target=str(template)[:500],
                               outcome='denied', detail={'surface': surface, 'reason': reason,
                                                         'method': request.method})
 

@@ -3,10 +3,15 @@
 Rule (same as platform-api-gateway ``server.py``): a caller's ``X-Request-ID`` is kept when it matches
 ``[A-Za-z0-9][A-Za-z0-9._:-]{0,127}``; ``X-Correlation-Id`` (cellkit, edge) is accepted as an alias; otherwise
 a new id (32 hex characters) is generated. The response always carries ``X-Request-ID``.
+
+On top of the gateway rule, a value that looks like a credential is replaced too, because the id is written to
+logs, Sentry, usage and audit rows: known key prefixes (``tba_``, ``sk_``, ``rk_``, ``pk_``, ``whsec_``, ``eyJ``),
+the JWT shape ``a.b.c``, and long high-entropy strings (over 64 characters with more than 4 bits per character).
 """
 import contextlib
 import contextvars
 import logging
+import math
 import re
 import sys
 import uuid
@@ -16,11 +21,29 @@ from typing import Any
 HEADER = 'X-Request-ID'
 REQUEST_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}')
 _SOURCES = (b'x-request-id', b'x-correlation-id')  # in order of preference
+_CREDENTIAL_PREFIX = re.compile(r'(?i)^(?:tba|sk|rk|pk|whsec)_|^eyJ')
+_JWT_SHAPE = re.compile(r'^[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}$')
 _CURRENT: contextvars.ContextVar[str | None] = contextvars.ContextVar('apikit_request_id', default=None)
 
 
 def new_request_id() -> str:
     return uuid.uuid4().hex
+
+
+def _entropy(value: str) -> float:
+    counts = {c: value.count(c) for c in set(value)}
+    return -sum(n / len(value) * math.log2(n / len(value)) for n in counts.values())
+
+
+def looks_like_credential(value: str) -> bool:
+    """True for a value that could be an API key, provider secret or JWT (never kept as a request id)."""
+    return bool(_CREDENTIAL_PREFIX.search(value) or _JWT_SHAPE.fullmatch(value)
+                or (len(value) > 64 and _entropy(value) > 4.0))
+
+
+def is_acceptable(value: str) -> bool:
+    """The gateway's charset and length rule, minus anything that looks like a credential."""
+    return bool(REQUEST_ID_RE.fullmatch(value)) and not looks_like_credential(value)
 
 
 def resolve_request_id(headers: Iterable[tuple[bytes, bytes]]) -> tuple[str, bool]:
@@ -32,7 +55,7 @@ def resolve_request_id(headers: Iterable[tuple[bytes, bytes]]) -> tuple[str, boo
             found[lname] = value.decode('latin-1').strip()
     for source in _SOURCES:
         candidate = found.get(source, '')
-        if REQUEST_ID_RE.fullmatch(candidate):
+        if is_acceptable(candidate):
             return candidate, False
     return new_request_id(), True
 
