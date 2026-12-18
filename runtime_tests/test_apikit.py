@@ -151,7 +151,7 @@ def test_request_id_accepts_gateway_rule_and_alias(headers, kept):
 
 
 CREDENTIAL_LIKE = ['tba_' + 'a' * 20, 'TBA_abc', 'sk_live_' + 'x' * 10, 'rk_test_1', 'pk_1', 'whsec_abc',
-                   'eyJhbGciOiJSUzI1NiJ9', 'aaaa.bbbb.cccc', 'hdr1.payload2.sig3-_',
+                   'eyJhbGciOiJSUzI1NiJ9', 'abcdefghij.klmnopqrstuv.wxyz0123456789ABCDEF',
                    'Zq3Kx9Lm2Pw8Rt5Yv1Bn6Cd4Fg7Hj0Ks3Lq9Wz2Xe5Rc8Vt1By4Nu7Mi0Ok3Pl6Qa9Sd2Fh5Gj8Kl1Zx4Cv7'[:90]]
 
 
@@ -168,7 +168,8 @@ def test_credential_like_request_ids_are_replaced(value):
 
 
 @pytest.mark.parametrize('value', ['abc-123', 'corr.1:2', uuid.uuid4().hex, str(uuid.uuid4()),
-                                   'order-2026-12-18.retry:2', 'a' * 128, 'x.y.z'])
+                                   'order-2026-12-18.retry:2', 'a' * 128, 'x.y.z', 'client.prod.retry',
+                                   'service-a.request-0001.attempt-2'])
 def test_ordinary_request_ids_are_kept(value):
     assert resolve_request_id([(b'x-request-id', value.encode())]) == (value, False)
 
@@ -389,6 +390,8 @@ def test_metering_never_stores_a_raw_key_and_never_raises(store_env):
     assert m.record(key_id='has space', operation='/v1/x', status=200) is None
     assert m.record(key_id='k', operation='/v1/x', status=200, units=-1) is None
     assert m.record(key_id='k', operation='/v1/x', status=200, request_id='bad id') is None
+    assert m.record(key_id='k', operation='/v1/x', status='oops') is None  # type: ignore[arg-type]
+    assert Meter(store, PRODUCT, billable=lambda s: 1 // 0 > 0).record(key_id='k', operation='/v1/x', status=200) is None
     with pytest.raises(ValueError):
         m.record(key_id='tba_x', operation='/v1/x', status=200, strict=True)
     assert m.export() == ([], 0)

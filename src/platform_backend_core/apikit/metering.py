@@ -67,9 +67,9 @@ class Meter:
 
         ``strict=False`` (default) never raises: metering must not break a customer call.
         """
-        if not self.billable(int(status)):
-            return None
         try:
+            if not self.billable(int(status)):
+                return None
             if not KEY_ID_RE.fullmatch(key_id or '') or key_id.startswith(self.forbidden):
                 raise ValueError('key_id must be a key identifier, never the key itself')
             if not isinstance(units, int) or isinstance(units, bool) or units < 0:

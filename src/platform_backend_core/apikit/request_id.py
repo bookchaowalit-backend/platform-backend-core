@@ -6,7 +6,7 @@ a new id (32 hex characters) is generated. The response always carries ``X-Reque
 
 On top of the gateway rule, a value that looks like a credential is replaced too, because the id is written to
 logs, Sentry, usage and audit rows: known key prefixes (``tba_``, ``sk_``, ``rk_``, ``pk_``, ``whsec_``, ``eyJ``),
-the JWT shape ``a.b.c``, and long high-entropy strings (over 64 characters with more than 4 bits per character).
+the JWT shape ``a.b.c`` (three base64url segments of 8+ characters, 40+ in all), and long high-entropy strings (over 64 characters with more than 4 bits per character).
 """
 import contextlib
 import contextvars
@@ -22,7 +22,9 @@ HEADER = 'X-Request-ID'
 REQUEST_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}')
 _SOURCES = (b'x-request-id', b'x-correlation-id')  # in order of preference
 _CREDENTIAL_PREFIX = re.compile(r'(?i)^(?:tba|sk|rk|pk|whsec)_|^eyJ')
-_JWT_SHAPE = re.compile(r'^[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}$')
+# A signed token: three base64url segments, long enough to carry a header, claims and a signature (a short
+# dotted id such as `client.prod.retry` stays a valid correlation id).
+_JWT_SHAPE = re.compile(r'^(?=.{40,}$)[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$')
 _CURRENT: contextvars.ContextVar[str | None] = contextvars.ContextVar('apikit_request_id', default=None)
 
 
