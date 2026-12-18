@@ -5,7 +5,9 @@ Tables (all prefixed ``apikit_``, additive only; schema version in ``apikit_sche
 - ``apikit_usage_events``: append-only, one row per key per billable call, unique (product, key_id, operation,
   request_id);
 - ``apikit_usage_daily``: daily rollup, rebuilt from the events (derived, safe to rebuild);
-- ``apikit_audit``: append-only admin/security events, hash-chained per product.
+- ``apikit_audit``: append-only admin/security events, hash-chained per product;
+- ``apikit_forward_cursor``: per product and stream ('usage'/'audit'), the last ``seq`` a forwarder delivered
+  downstream (schema version 2). It only moves forward.
 Append-only is enforced by triggers in both dialects (usage rows may only increase ``duplicates``).
 """
 import sqlite3
@@ -15,7 +17,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from typing import Any, Protocol
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _GUARDED_USAGE_COLUMNS = ('seq', 'event_id', 'product', 'key_id', 'operation', 'units', 'status', 'request_id',
                           'occurred_at', 'day')
@@ -51,8 +53,11 @@ SQLITE_STATEMENTS: tuple[str, ...] = (
     WHEN """ + ' OR '.join(f'NEW.{c} IS NOT OLD.{c}' for c in _GUARDED_USAGE_COLUMNS) + """
       OR NEW.duplicates < OLD.duplicates
     BEGIN SELECT RAISE(ABORT, 'apikit_usage_events is append-only'); END""",
-    (f"INSERT OR IGNORE INTO apikit_schema (version, applied_at) VALUES ({SCHEMA_VERSION}, "
-     "strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))"),
+    """CREATE TABLE IF NOT EXISTS apikit_forward_cursor (
+    product TEXT NOT NULL, stream TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
+    PRIMARY KEY (product, stream))""",
+    *(f"INSERT OR IGNORE INTO apikit_schema (version, applied_at) VALUES ({v}, "
+      "strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))" for v in range(1, SCHEMA_VERSION + 1)),
 )
 
 POSTGRES_SCHEMA = """
@@ -93,7 +98,10 @@ CREATE OR REPLACE TRIGGER apikit_usage_no_delete BEFORE DELETE ON apikit_usage_e
     FOR EACH ROW EXECUTE FUNCTION apikit_append_only();
 CREATE OR REPLACE TRIGGER apikit_usage_only_duplicates BEFORE UPDATE ON apikit_usage_events
     FOR EACH ROW EXECUTE FUNCTION apikit_usage_guard();
-INSERT INTO apikit_schema (version) VALUES (1) ON CONFLICT DO NOTHING;
+CREATE TABLE IF NOT EXISTS apikit_forward_cursor (
+    product TEXT NOT NULL, stream TEXT NOT NULL, seq BIGINT NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
+    PRIMARY KEY (product, stream));
+INSERT INTO apikit_schema (version) VALUES (1), (2) ON CONFLICT DO NOTHING;
 """
 
 USAGE_COLUMNS = ('seq', 'event_id', 'product', 'key_id', 'operation', 'units', 'status', 'request_id',
@@ -122,7 +130,12 @@ class AuditStore(Protocol):
     def audit_list(self, product: str, after_seq: int, limit: int) -> list[tuple]: ...
 
 
-class Store(QuotaStore, UsageStore, AuditStore, Protocol):
+class CursorStore(Protocol):
+    def cursor_get(self, product: str, stream: str) -> int: ...
+    def cursor_set(self, product: str, stream: str, seq: int) -> int: ...
+
+
+class Store(QuotaStore, UsageStore, AuditStore, CursorStore, Protocol):
     """Everything the kit needs from storage. Both SQL adapters implement all of it."""
 
     def migrate(self) -> None: ...
@@ -249,6 +262,27 @@ class _SQLStore:
             rows = self._x(c, f'SELECT {", ".join(AUDIT_COLUMNS)} FROM apikit_audit WHERE product = ? AND seq > ? '
                               'ORDER BY seq LIMIT ?', (product, after_seq, limit)).fetchall()
         return [tuple(r) for r in rows]
+
+
+    # --- forward cursors ---------------------------------------------------------------------------------
+
+    def cursor_get(self, product: str, stream: str) -> int:
+        with self._tx() as c:
+            row = self._x(c, 'SELECT seq FROM apikit_forward_cursor WHERE product = ? AND stream = ?',
+                          (product, stream)).fetchone()
+        return int(row[0]) if row else 0
+
+    def cursor_set(self, product: str, stream: str, seq: int) -> int:
+        """Move the cursor to ``seq`` unless it is already further; returns the stored value."""
+        if isinstance(seq, bool) or not isinstance(seq, int) or seq < 0:
+            raise ValueError('cursor must be a non-negative integer')
+        with self._tx() as c:
+            row = self._x(c, 'INSERT INTO apikit_forward_cursor (product, stream, seq, updated_at) VALUES (?, ?, ?, ?) '
+                             'ON CONFLICT (product, stream) DO UPDATE SET seq = CASE WHEN excluded.seq > '
+                             'apikit_forward_cursor.seq THEN excluded.seq ELSE apikit_forward_cursor.seq END, '
+                             'updated_at = excluded.updated_at RETURNING seq',
+                          (product, stream, seq, utc_stamp())).fetchone()
+        return int(row[0])
 
 
 class SQLiteStore(_SQLStore):

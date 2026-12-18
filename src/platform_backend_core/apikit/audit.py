@@ -2,8 +2,8 @@
 
 Events: key create/disable/enable/rotate, plan change, admin authentication failures, admin reads of customer
 lists. ``detail`` holds small structured facts (plan names, counts, booleans), never secrets, keys, tokens or
-personal data such as email addresses. The local table is the record; ``AuditForwarder`` is the interface for
-copying events to platform-security ``POST /v1/audit`` later (it needs a service token, so it is not wired).
+personal data such as email addresses. The local table is the record; ``forward.Forwarder`` copies events to
+platform-security ``POST /v1/audit/events`` when the product switches it on (``AuditForwarder`` is its interface).
 """
 import hashlib
 import json
@@ -162,7 +162,27 @@ class AuditLog:
             return True
 
 
+_LABEL_BAD = re.compile(r'[^a-z0-9_.-]+')
+
+
+def security_label(value: str | None, *, fallback: str = 'none') -> str:
+    """A platform-security identifier label: ``[a-z][a-z0-9_.-]{0,63}`` (lower-cased, other characters -> ``_``)."""
+    text = _LABEL_BAD.sub('_', (value or '').strip().lower()).strip('_')
+    if not text or not text[0].isalpha():
+        text = f'x_{text}' if text else fallback
+    return text[:64]
+
+
 def to_platform_security(event: AuditEvent) -> dict[str, Any]:
-    """Body and idempotency key for platform-security ``POST /v1/audit`` (action and target max 64)."""
-    return {'idempotency_key': event.event_id, 'body': {'action': f'{event.product}:{event.action}'[:64],
-                                                        'target': (event.target or '-')[:64]}}
+    """One event in the platform-security ``POST /v1/audit/events`` batch shape.
+
+    platform-security keeps identifier labels only (no free text, no detail): ``action`` is
+    ``<product>.<action>`` (plus ``.denied``/``.failure`` when that outcome is not already in the name), ``target``
+    the event target as a label. The local hash-chained row stays the full record; ``idempotency_key`` (the event
+    id) joins the two. Workspace and actor are bound by platform-security from the service token.
+    """
+    action = f'{event.product}.{event.action}'
+    if event.outcome != 'success' and not action.endswith('.' + event.outcome):
+        action = f'{action}.{event.outcome}'
+    return {'idempotency_key': event.event_id, 'action': security_label(action),
+            'target': security_label(event.target)}

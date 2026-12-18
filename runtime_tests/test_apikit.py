@@ -452,10 +452,11 @@ def test_forwarding_maps_to_the_credits_shape(store_env):
     assert m.forward(forwarder, after_seq=cursor) == cursor
     with pytest.raises(ValueError):
         m.export(settle_seconds=-1)
-    assert [s['attributes']['request_id'] for s in sent] == ['r0', 'r1', 'r2']
-    assert sent[0]['workspace_id'] == 'ws-1' and sent[2]['workspace_id'] is None
-    assert set(sent[0]) == {'workspace_id', 'product', 'meter', 'quantity', 'unit', 'occurred_at',
-                            'idempotency_key', 'attributes'}
+    assert [s['request_id'] for s in sent] == ['r0', 'r1', 'r2']
+    assert sent[0]['workspace_id'] == 'ws-1' and 'workspace_id' not in sent[2]
+    assert set(sent[2]) == {'product', 'key_id', 'operation', 'request_id', 'quantity', 'unit', 'occurred_at',
+                            'source_event_id', 'attributes'}
+    assert sent[2]['attributes'] == {'status': 200, 'duplicates': 0} and sent[2]['operation'] == '/v1/x'
     assert to_credits_usage(m.export()[0][0])['quantity'] == 1
 
 
@@ -473,8 +474,7 @@ def test_audit_chain_records_request_id_and_verifies(store_env):
     assert log.verify() == {'ok': True, 'checked': 2, 'first_broken_seq': None}
     assert AuditLog(store, 'other-product').verify()['checked'] == 0  # chains are per product
     body = to_platform_security(first)
-    assert body == {'idempotency_key': first.event_id, 'body': {'action': 'demo-api:admin.key.create',
-                                                                 'target': 'k_1'}}
+    assert body == {'idempotency_key': first.event_id, 'action': 'demo-api.admin.key.create', 'target': 'k_1'}
 
 
 def test_audit_detects_tampering(tmp_path):
@@ -660,7 +660,7 @@ def test_schema_is_additive_and_idempotent(tmp_path):
         SQLiteStore(path).migrate()
     conn = sqlite3.connect(path)
     assert conn.execute('SELECT v FROM existing').fetchall() == [('kept',)]
-    assert conn.execute('SELECT version FROM apikit_schema').fetchall() == [(1,)]
+    assert conn.execute('SELECT version FROM apikit_schema ORDER BY version').fetchall() == [(1,), (2,)]
     for statement in SQLITE_STATEMENTS:
         assert 'DROP' not in statement.upper() and 'ALTER' not in statement.upper()
     with pytest.raises(ValueError):
