@@ -523,10 +523,11 @@ ISSUER, AUDIENCE = 'https://identity.example.test', 'demo-api-admin'
 OWNER = str(uuid.UUID(int=1))
 
 
-def _token(private, *, sub=OWNER, scope='demo:admin', aud=AUDIENCE, lifetime=300):
+def _token(private, *, sub=OWNER, scope='demo:admin', aud=AUDIENCE, lifetime=300, **extra):
     now = int(time.time())
     return jwt.encode({'iss': ISSUER, 'aud': aud, 'sub': sub, 'ws': str(uuid.UUID(int=2)), 'iat': now,
-                       'exp': now + lifetime, 'jti': uuid.uuid4().hex, 'scope': scope}, private, algorithm='RS256')
+                       'exp': now + lifetime, 'jti': uuid.uuid4().hex, 'scope': scope, **extra}, private,
+                      algorithm='RS256')
 
 
 @pytest.fixture
@@ -619,6 +620,21 @@ def test_denied_audit_stores_the_route_template_not_the_raw_path(admin_env):
     [event] = [e for e in admin_env.log.list() if e.action == 'admin.auth.denied']
     assert event.target == '/v1/admin/keys/{name}'
     assert secretish not in repr(admin_env.log.list())
+
+
+def test_internal_surface_takes_a_persons_own_token_only(admin_env):
+    """platform-identity's Google exchange issues iss/aud/sub/ws/iat/exp/jti(/scope); service and delegated tokens
+    add client_id, act and via. Those are refused even when their subject is on the allow-list."""
+    admin_env.settings['TBA_ADMIN_MODE'] = 'internal'
+    extras: list[dict[str, Any]] = [{'client_id': 'some-service'}, {'act': {'sub': str(uuid.uuid4())}, 'via': ['gw']},
+                                    {'via': []}, {'act': None}]
+    for extra in extras:
+        assert _internal(admin_env, _token(admin_env.private, **extra)).status_code == 403
+    assert _internal(admin_env, _token(admin_env.private)).status_code == 200
+    reasons = [e.detail.get('reason') for e in admin_env.log.list() if e.outcome == 'denied']
+    assert reasons == ['delegated'] * 4
+    from platform_backend_core.apikit.admin import _person_token
+    assert _person_token(None) is False and _person_token('x') is False
 
 
 def test_both_mode_serves_both_surfaces_during_migration(admin_env):
