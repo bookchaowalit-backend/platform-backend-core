@@ -17,8 +17,10 @@ audience), whose subject is in ``<PREFIX>ADMIN_ACTORS`` and, when set, has scope
 own token only: a delegated or service token (claims ``act``, ``via`` or ``client_id``, which platform-identity puts
 on client_credentials and delegated exchanges) is refused even when its subject is listed. Deny by default: no hosts, no verifier settings or no actors means nobody gets in. Every refusal is audited.
 """
+import base64
 import enum
 import hmac
+import json
 import logging
 import os
 import threading
@@ -26,7 +28,6 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-import jwt
 from fastapi import Header, HTTPException, Request
 
 from ..auth import AuthenticationError, TokenVerifier
@@ -38,10 +39,11 @@ NOT_A_PERSON_CLAIMS = frozenset({'act', 'via', 'client_id'})
 
 
 def _person_token(authorization: str | None) -> bool:
-    """Called only after ``TokenVerifier.verify`` succeeded on the same header, so the signature is already checked:
-    the token carries no delegation or service claims."""
+    """Called only after ``TokenVerifier.verify`` succeeded on the same header (signature, issuer, audience and times
+    are already checked); this only reads the payload's claim names: no delegation or service claims."""
     try:
-        claims = jwt.decode((authorization or '').split(' ', 1)[1], options={'verify_signature': False})
+        payload = (authorization or '').split(' ', 1)[1].split('.')[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4)))
     except Exception:  # noqa: BLE001  unreadable here means refuse
         return False
     return isinstance(claims, dict) and not (NOT_A_PERSON_CLAIMS & claims.keys())
