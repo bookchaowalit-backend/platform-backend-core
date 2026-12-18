@@ -125,6 +125,10 @@ def _rid_app():
         logging.getLogger('apikit.test').info('inside')
         return {'state': request.state.request_id, 'ctx': current_request_id()}
 
+    @app.get('/boom')
+    def boom():
+        raise RuntimeError('unhandled')
+
     @app.get('/own')
     def own():
         from fastapi.responses import JSONResponse
@@ -161,6 +165,14 @@ def test_request_id_generated_when_missing_and_overrides_the_app_header():
     r = client.get('/own', headers={'X-Request-ID': 'mine'})
     assert r.headers.get_list('X-Request-ID') == ['mine']
     assert current_request_id() is None  # reset after the request
+
+
+def test_unhandled_errors_keep_the_500_body_and_carry_the_request_id():
+    client = TestClient(_rid_app(), raise_server_exceptions=False)
+    r = client.get('/boom', headers={'X-Request-ID': 'err-1'})
+    assert (r.status_code, r.text, r.headers['X-Request-ID']) == (500, 'Internal Server Error', 'err-1')
+    with pytest.raises(RuntimeError):
+        TestClient(_rid_app()).get('/boom')  # still re-raised for the server, logs and Sentry
 
 
 def test_request_id_reaches_logs_and_sentry(monkeypatch, caplog):
@@ -288,6 +300,13 @@ def test_quota_fail_open_and_fail_closed():
         q.hit('k', {'hour': 1})
     with pytest.raises(ValueError):
         q.hit('', {'day': 1})
+    bad_units: tuple[Any, ...] = (-1, True, 1.5)
+    for bad in bad_units:
+        with pytest.raises(ValueError):
+            q.hit('k', {'day': 10}, units=bad)  # a negative cost would lower the counter
+    with pytest.raises(sqlite3.OperationalError):
+        q.prune(q.clock() + 41 * 86400)  # the store is down ...
+    assert q.fallback.quota_used(PRODUCT, 'k', 'day', '2025-12-06') == 0  # ... but the fallback was pruned
     with pytest.raises(ValueError):
         Quota(MemoryQuotaStore(), '')
 
@@ -370,14 +389,19 @@ def test_usage_and_audit_tables_are_append_only(store_env):
 
 def test_forwarding_maps_to_the_credits_shape(store_env):
     store, _ = store_env
-    m = Meter(store, PRODUCT)
+    clock = Clock()
+    m = Meter(store, PRODUCT, clock=clock)
     for i in range(3):
         m.record(key_id='k', operation='/v1/x', status=200, request_id=f'r{i}')
     sent: list[dict] = []
     forwarder = types.SimpleNamespace(send=sent.extend)
+    assert m.forward(forwarder) == 0 and sent == []  # too recent: held back until settled
+    clock.now += 61
     cursor = m.forward(forwarder, limit=2, workspace_of=lambda key: 'ws-1')
     cursor = m.forward(forwarder, after_seq=cursor, limit=2)
     assert m.forward(forwarder, after_seq=cursor) == cursor
+    with pytest.raises(ValueError):
+        m.export(settle_seconds=-1)
     assert [s['attributes']['request_id'] for s in sent] == ['r0', 'r1', 'r2']
     assert sent[0]['workspace_id'] == 'ws-1' and sent[2]['workspace_id'] is None
     assert set(sent[0]) == {'workspace_id', 'product', 'meter', 'quantity', 'unit', 'occurred_at',

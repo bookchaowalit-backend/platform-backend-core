@@ -74,15 +74,27 @@ class RequestIdMiddleware:
         if self.sentry:
             _tag_sentry(request_id)
         raw = request_id.encode()
+        started = False
 
         async def send_with_id(message: dict) -> None:
+            nonlocal started
             if message['type'] == 'http.response.start':
+                started = True
                 headers = [(k, v) for k, v in message.get('headers', []) if k.lower() != b'x-request-id']
                 message = {**message, 'headers': [*headers, (b'x-request-id', raw)]}
             await send(message)
 
         try:
             await self.app(scope, receive, send_with_id)
+        except Exception:
+            # An unhandled error: answer the same plain 500 Starlette's ServerErrorMiddleware would, but with the
+            # request id, then re-raise so the server error middleware, the logs and Sentry still see the error.
+            if scope['type'] == 'http' and not started:
+                await send_with_id({'type': 'http.response.start', 'status': 500,
+                                    'headers': [(b'content-type', b'text/plain; charset=utf-8'),
+                                                (b'content-length', b'21')]})
+                await send_with_id({'type': 'http.response.body', 'body': b'Internal Server Error'})
+            raise
         finally:
             _CURRENT.reset(token)
 

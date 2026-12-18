@@ -62,6 +62,9 @@ class Quota:
                 raise ValueError(f'unknown period {period}')
         now = self.clock()
         per = {p: (units[p] if isinstance(units, Mapping) else units) for p in limits}
+        for period, cost in per.items():
+            if isinstance(cost, bool) or not isinstance(cost, int) or cost < 0:
+                raise ValueError(f'units for {period} must be a non-negative integer')
         checks = [(p, bucket_of(p, now), int(limits[p]), int(per[p])) for p in limits]
         degraded = False
         try:
@@ -96,8 +99,10 @@ class Quota:
         now = self.clock() if now is None else now
         removed = 0
         for period, keep in KEEP_BUCKETS.items():
-            removed += self.store.quota_prune(self.product, period, bucket_of(period, now - keep))
+            # The fallback first: during a store outage it is the one that grows.
             self.fallback.quota_prune(self.product, period, bucket_of(period, now - keep))
+        for period, keep in KEEP_BUCKETS.items():
+            removed += self.store.quota_prune(self.product, period, bucket_of(period, now - keep))
         return removed
 
     def _maybe_prune(self, now: float) -> None:

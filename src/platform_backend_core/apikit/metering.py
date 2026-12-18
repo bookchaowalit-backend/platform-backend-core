@@ -85,22 +85,37 @@ class Meter:
         return [dict(zip(names, (*r[:2], *(int(v) for v in r[2:])), strict=True))
                 for r in self.store.usage_rollup(self.product, day)]
 
-    def export(self, after_seq: int = 0, limit: int = 500) -> tuple[list[UsageEvent], int]:
+    def export(self, after_seq: int = 0, limit: int = 500, *,
+               settle_seconds: float = 0) -> tuple[list[UsageEvent], int]:
         """Events after the cursor, oldest first, and the next cursor.
 
-        On PostgreSQL, sequence values can commit out of order; a forwarder that must not skip any event re-reads
-        a small overlap (``after_seq - 1000``) and relies on downstream idempotency by event_id.
+        ``settle_seconds`` stops at the first event younger than that: on PostgreSQL a lower ``seq`` can commit
+        after a higher one, so a cursor that runs ahead of in-flight transactions could skip an event. Holding
+        back recent events (longer than any write transaction can stay open) keeps the cursor behind them.
         """
         if not 1 <= limit <= 5000:
             raise ValueError('limit must be 1..5000')
+        if settle_seconds < 0:
+            raise ValueError('settle_seconds must be >= 0')
         rows = self.store.usage_export(self.product, max(0, after_seq), limit)
         events = [UsageEvent(**dict(zip(USAGE_COLUMNS, r, strict=True))) for r in rows]
+        if settle_seconds:
+            horizon = utc_stamp(self.clock() - settle_seconds)
+            settled = []
+            for event in events:
+                if event.occurred_at > horizon:
+                    break
+                settled.append(event)
+            events = settled
         return events, (events[-1].seq if events else after_seq)
 
     def forward(self, forwarder: UsageForwarder, *, after_seq: int = 0, limit: int = 500,
-                workspace_of: Callable[[str], str | None] | None = None) -> int:
-        """Send one batch in the platform-credits shape; returns the next cursor (unchanged on failure)."""
-        events, cursor = self.export(after_seq, limit)
+                workspace_of: Callable[[str], str | None] | None = None, settle_seconds: float = 60) -> int:
+        """Send one batch in the platform-credits shape; returns the next cursor (unchanged on failure).
+
+        Only events older than ``settle_seconds`` are sent (see ``export``); downstream dedupes by event_id.
+        """
+        events, cursor = self.export(after_seq, limit, settle_seconds=settle_seconds)
         if events:
             forwarder.send([to_credits_usage(e, workspace_of(e.key_id) if workspace_of else None) for e in events])
         return cursor
