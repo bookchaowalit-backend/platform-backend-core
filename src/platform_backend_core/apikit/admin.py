@@ -13,11 +13,14 @@ internal   off (404, also with the right token)             on   (cutover done)
 The internal surface answers only when the request's Host is in ``<PREFIX>ADMIN_HOSTS`` (the service's private
 host name, e.g. ``api.railway.internal``; a public edge never routes that host to the service) and carries an
 RS256 bearer token from platform-identity, verified with ``platform_backend_core.TokenVerifier`` (exact issuer and
-audience), whose subject is in ``<PREFIX>ADMIN_ACTORS`` and, when set, has scope ``<PREFIX>ADMIN_SCOPE``.
-Deny by default: no hosts, no verifier settings or no actors means nobody gets in. Every refusal is audited.
+audience), whose subject is in ``<PREFIX>ADMIN_ACTORS`` and, when set, has scope ``<PREFIX>ADMIN_SCOPE``. A person's
+own token only: a delegated or service token (claims ``act``, ``via`` or ``client_id``, which platform-identity puts
+on client_credentials and delegated exchanges) is refused even when its subject is listed. Deny by default: no hosts, no verifier settings or no actors means nobody gets in. Every refusal is audited.
 """
+import base64
 import enum
 import hmac
+import json
 import logging
 import os
 import threading
@@ -31,6 +34,19 @@ from ..auth import AuthenticationError, TokenVerifier
 from .audit import AuditLog
 
 _LOG = logging.getLogger('platform_backend_core.apikit.admin')
+# Claims platform-identity sets on service (client_credentials) and delegated tokens; never on a person's own token.
+NOT_A_PERSON_CLAIMS = frozenset({'act', 'via', 'client_id'})
+
+
+def _person_token(authorization: str | None) -> bool:
+    """Called only after ``TokenVerifier.verify`` succeeded on the same header (signature, issuer, audience and times
+    are already checked); this only reads the payload's claim names: no delegation or service claims."""
+    try:
+        payload = (authorization or '').split(' ', 1)[1].split('.')[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4)))
+    except Exception:  # noqa: BLE001  unreadable here means refuse
+        return False
+    return isinstance(claims, dict) and not (NOT_A_PERSON_CLAIMS & claims.keys())
 
 
 class AdminMode(enum.StrEnum):
@@ -152,6 +168,9 @@ class AdminGuard:
                 self._deny(request, 'internal', 'token')
                 raise HTTPException(401, 'unauthorized', headers={'WWW-Authenticate': 'Bearer'}) from None
             actor = str(token_principal.actor).lower()
+            if not _person_token(request.headers.get('authorization')):
+                self._deny(request, 'internal', 'delegated', actor)
+                raise HTTPException(403, 'forbidden')
             if actor not in cfg.allowed_actors:
                 self._deny(request, 'internal', 'actor', actor)
                 raise HTTPException(403, 'forbidden')

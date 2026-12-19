@@ -44,7 +44,7 @@ class UsageEvent:
 
 
 class UsageForwarder(Protocol):
-    """Sends a batch downstream (platform-credits ``POST /v1/usage`` later). Must be idempotent on event_id."""
+    """Sends a batch downstream (platform-credits ``POST /v1/usage``); raises when it was not accepted."""
 
     def send(self, events: Sequence[dict[str, Any]]) -> None: ...
 
@@ -132,12 +132,18 @@ class Meter:
 
 
 def to_credits_usage(event: UsageEvent, workspace_id: str | None = None) -> dict[str, Any]:
-    """Map to the platform-credits ``usage_events`` shape (architecture-docs shared-platform-p1-design §1)."""
-    return {'workspace_id': workspace_id, 'product': event.product, 'meter': event.operation,
-            'quantity': event.units, 'unit': 'call', 'occurred_at': event.occurred_at,
-            'idempotency_key': event.event_id,
-            'attributes': {'key_id': event.key_id, 'status': event.status, 'request_id': event.request_id,
-                           'duplicates': event.duplicates}}
+    """One event in the platform-credits ``POST /v1/usage`` batch shape (record only; credits charges nothing).
+
+    Credits dedupes on (workspace, product, key_id, operation, request_id), the same key as here. ``workspace_id``
+    is optional: credits takes the workspace from the service token and refuses a different one.
+    """
+    body: dict[str, Any] = {'product': event.product, 'key_id': event.key_id, 'operation': event.operation,
+                            'request_id': event.request_id, 'quantity': event.units, 'unit': 'call',
+                            'occurred_at': event.occurred_at, 'source_event_id': event.event_id,
+                            'attributes': {'status': event.status, 'duplicates': event.duplicates}}
+    if workspace_id is not None:
+        body['workspace_id'] = workspace_id
+    return body
 
 
 def event_dict(event: UsageEvent) -> dict[str, Any]:

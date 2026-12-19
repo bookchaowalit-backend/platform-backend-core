@@ -68,11 +68,29 @@ New products start in `internal` mode with no static token. Variables: `MYAPI_AD
 `MYAPI_ADMIN_JWT_AUDIENCE`, `MYAPI_ADMIN_JWT_JWKS_URL`, `MYAPI_ADMIN_ACTORS` (owner subject UUIDs),
 optional `MYAPI_ADMIN_SCOPE`. Handlers read the caller with `admin_of(request)`.
 
+## 6b. Forwarding (optional, off by default)
+
+```python
+from platform_backend_core.apikit import build_forwarder
+
+FORWARDER = build_forwarder('MYAPI_', cursors=store, product=PRODUCT, meter=meter, audit=audit)
+# in the app lifespan: if FORWARDER: FORWARDER.start() ... FORWARDER.stop()
+```
+
+Variables (the receiver must list this client: credits `CREDITS_USAGE_PRODUCTS_JSON` binds its subject to the product): `MYAPI_USAGE_FORWARD=on` + `MYAPI_USAGE_FORWARD_URL` (credits `https://.../v1/usage`),
+`MYAPI_AUDIT_FORWARD=on` + `MYAPI_AUDIT_FORWARD_URL` (security `https://.../v1/audit/events`), and the service
+identity `MYAPI_FORWARD_TOKEN_URL`, `MYAPI_FORWARD_CLIENT_ID`, `MYAPI_FORWARD_PRIVATE_KEY_PEM` (secret store
+only). Register the client in platform-identity first (scopes `credits:usage-write`, `audit:write`; audiences
+`credits-api`, `security-api`). A missing variable keeps forwarding off and logs the names that are missing.
+Run it in one process only (one replica, or one worker), like any cursor-based job.
+
 ## 7. Tests to copy
 
 From `runtime_tests/test_apikit.py`: quota survives a restart, refused calls change nothing, concurrency,
 duplicate request ids meter once, audit rows carry the request id, the public host never serves the
-admin surface, and the admin surface refuses a wrong host, token, actor or scope.
+admin surface, and the admin surface refuses a wrong host, token, actor or scope. From
+`runtime_tests/test_apikit_forward.py`: forwarding is off by default, the cursor moves only after acceptance and
+survives a restart, one stream's outage does not hold up the other, and nothing secret reaches the logs.
 
 ## 8. Checklist before production
 

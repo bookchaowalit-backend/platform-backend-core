@@ -452,10 +452,11 @@ def test_forwarding_maps_to_the_credits_shape(store_env):
     assert m.forward(forwarder, after_seq=cursor) == cursor
     with pytest.raises(ValueError):
         m.export(settle_seconds=-1)
-    assert [s['attributes']['request_id'] for s in sent] == ['r0', 'r1', 'r2']
-    assert sent[0]['workspace_id'] == 'ws-1' and sent[2]['workspace_id'] is None
-    assert set(sent[0]) == {'workspace_id', 'product', 'meter', 'quantity', 'unit', 'occurred_at',
-                            'idempotency_key', 'attributes'}
+    assert [s['request_id'] for s in sent] == ['r0', 'r1', 'r2']
+    assert sent[0]['workspace_id'] == 'ws-1' and 'workspace_id' not in sent[2]
+    assert set(sent[2]) == {'product', 'key_id', 'operation', 'request_id', 'quantity', 'unit', 'occurred_at',
+                            'source_event_id', 'attributes'}
+    assert sent[2]['attributes'] == {'status': 200, 'duplicates': 0} and sent[2]['operation'] == '/v1/x'
     assert to_credits_usage(m.export()[0][0])['quantity'] == 1
 
 
@@ -473,8 +474,7 @@ def test_audit_chain_records_request_id_and_verifies(store_env):
     assert log.verify() == {'ok': True, 'checked': 2, 'first_broken_seq': None}
     assert AuditLog(store, 'other-product').verify()['checked'] == 0  # chains are per product
     body = to_platform_security(first)
-    assert body == {'idempotency_key': first.event_id, 'body': {'action': 'demo-api:admin.key.create',
-                                                                 'target': 'k_1'}}
+    assert body == {'idempotency_key': first.event_id, 'action': 'demo-api.admin.key.create', 'target': 'k_1'}
 
 
 def test_audit_detects_tampering(tmp_path):
@@ -523,10 +523,11 @@ ISSUER, AUDIENCE = 'https://identity.example.test', 'demo-api-admin'
 OWNER = str(uuid.UUID(int=1))
 
 
-def _token(private, *, sub=OWNER, scope='demo:admin', aud=AUDIENCE, lifetime=300):
+def _token(private, *, sub=OWNER, scope='demo:admin', aud=AUDIENCE, lifetime=300, **extra):
     now = int(time.time())
     return jwt.encode({'iss': ISSUER, 'aud': aud, 'sub': sub, 'ws': str(uuid.UUID(int=2)), 'iat': now,
-                       'exp': now + lifetime, 'jti': uuid.uuid4().hex, 'scope': scope}, private, algorithm='RS256')
+                       'exp': now + lifetime, 'jti': uuid.uuid4().hex, 'scope': scope, **extra}, private,
+                      algorithm='RS256')
 
 
 @pytest.fixture
@@ -621,6 +622,21 @@ def test_denied_audit_stores_the_route_template_not_the_raw_path(admin_env):
     assert secretish not in repr(admin_env.log.list())
 
 
+def test_internal_surface_takes_a_persons_own_token_only(admin_env):
+    """platform-identity's Google exchange issues iss/aud/sub/ws/iat/exp/jti(/scope); service and delegated tokens
+    add client_id, act and via. Those are refused even when their subject is on the allow-list."""
+    admin_env.settings['TBA_ADMIN_MODE'] = 'internal'
+    extras: list[dict[str, Any]] = [{'client_id': 'some-service'}, {'act': {'sub': str(uuid.uuid4())}, 'via': ['gw']},
+                                    {'via': []}, {'act': None}]
+    for extra in extras:
+        assert _internal(admin_env, _token(admin_env.private, **extra)).status_code == 403
+    assert _internal(admin_env, _token(admin_env.private)).status_code == 200
+    reasons = [e.detail.get('reason') for e in admin_env.log.list() if e.outcome == 'denied']
+    assert reasons == ['delegated'] * 4
+    from platform_backend_core.apikit.admin import _person_token
+    assert _person_token(None) is False and _person_token('x') is False
+
+
 def test_both_mode_serves_both_surfaces_during_migration(admin_env):
     admin_env.settings['TBA_ADMIN_MODE'] = 'both'
     assert admin_env.client.post('/v1/admin/keys', headers={'X-Admin-Token': 'static-secret'}).status_code == 200
@@ -660,7 +676,7 @@ def test_schema_is_additive_and_idempotent(tmp_path):
         SQLiteStore(path).migrate()
     conn = sqlite3.connect(path)
     assert conn.execute('SELECT v FROM existing').fetchall() == [('kept',)]
-    assert conn.execute('SELECT version FROM apikit_schema').fetchall() == [(1,)]
+    assert conn.execute('SELECT version FROM apikit_schema ORDER BY version').fetchall() == [(1,), (2,)]
     for statement in SQLITE_STATEMENTS:
         assert 'DROP' not in statement.upper() and 'ALTER' not in statement.upper()
     with pytest.raises(ValueError):
