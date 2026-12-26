@@ -1,8 +1,11 @@
 # platform-backend-core — Product brief
 
 **Slug:** `bookchaowalit-backend/platform-backend-core`
-**Updated:** 2026-10-24
+**Updated:** 2026-12-27
 **Status:** shared library plus contract schemas; nothing here is deployed
+**Decision:** keep, not archived in favour of `book-developer-platform` (owner
+confirmed 2026-10-16; see [`docs/DECISION.md`](docs/DECISION.md)). Still open:
+platform repositories run their own copies of `check.py`, not one shared check.
 
 ## Purpose
 
